@@ -1,39 +1,42 @@
-"""Probe answering: turn probes into counted answers.
+"""Probe answering: turn canonical probes into counted answers.
 
-Contract
---------
-``answer(index, cache, request, meter=None) -> {"rid": str, "total": int,
-"head": [str, ...]}``
-    One answer for one probe.
-``answer_all(index, cache, requests, meter=None) -> [answer, ...]``
-    One answer per probe, in input order.
+The answer never scans the event stream: a probe resolves one
+``(family, value)`` cell.  The cache serves repeated cells; on a miss the
+main table is examined once and the resulting counters are cached.
 
-Cost model
-----------
-Every scanned record costs one ``query_ops`` unit.
+Cost accounting (``query_ops``)
+-------------------------------
+Each probe costs one lookup unit.  A cache miss additionally costs
+:data:`MISS_WEIGHT` indexed-read units (the main-table examination and the
+head copy).  A warm re-run therefore costs strictly less than the first
+pass.
 """
 
 from __future__ import annotations
 
 from .ingest import bump
 
+#: Extra query units charged for a cold main-table read on top of the lookup.
+MISS_WEIGHT = 2
+
 
 def answer(index, cache, request, meter=None):
-    """Answer one probe by walking the stored records."""
-    field = request["facet"]
+    """Answer one canonical probe via the cache/index cell."""
+    kind = request["facet"]
     value = request["key"]
     want = int(request["want"])
-    total = 0
-    heads = []
-    for record in getattr(index, "records", []):
-        bump(meter, "query_ops")
-        if record.get(field) == value:
-            total += 1
-            heads.append(record["eid"])
-    heads.sort()
-    return {"rid": request["rid"], "total": total, "head": heads[:want]}
+
+    stat = cache.lookup(kind, value, meter)
+    if stat is None:
+        stat = index.examine(kind, value, meter)
+        bump(meter, "query_ops", MISS_WEIGHT)
+        cache.store(kind, value, stat, meter)
+
+    total = int(stat["n"])
+    head = list(stat["top"])[:want]
+    return {"rid": request["rid"], "total": total, "head": head}
 
 
 def answer_all(index, cache, requests, meter=None):
-    """Answer every probe in input order."""
+    """Answer every canonical probe in input order."""
     return [answer(index, cache, request, meter) for request in requests]
